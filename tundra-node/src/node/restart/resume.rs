@@ -51,6 +51,13 @@ pub struct CarriedUdp {
     pub ingress: Vec<(UdpIngressRec, Arc<UdpSocket>)>,
 }
 
+impl CarriedUdp {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.egress.is_empty() && self.ingress.is_empty()
+    }
+}
+
 #[derive(Debug)]
 pub struct PeerResume {
     pub parity: Parity,
@@ -245,6 +252,8 @@ fn adopt_stream(fd: RawFd) -> Result<TcpStream, anyhow::Error> {
     let std = unsafe { std::net::TcpStream::from_raw_fd(fd) };
     reclaim(fd)?;
     std.set_nonblocking(true)?;
+    // until the relay is re-attached, any way this image lets go of it must read as a reset
+    let _ = socket2::SockRef::from(&std).set_linger(Some(std::time::Duration::ZERO));
     let tcp = TcpStream::from_std(std)?;
     Ok(tcp)
 }
@@ -335,6 +344,7 @@ async fn reconnect(node: Arc<Node>, peers: Vec<uuid::Uuid>) {
 
 pub async fn attach_all(node: Arc<Node>, conn: Arc<PeerConn>, carried: PeerResume) {
     let ids: Vec<_> = carried.flows.iter().map(|f| f.id).collect();
+    conn.tcp.lock().skip_past(&ids);
     if !announce(&conn, &ids).await {
         tracing::warn!(peer = %conn.peer, "failed to announce the resumed flows");
         for flow in carried.flows {
@@ -345,8 +355,6 @@ pub async fn attach_all(node: Arc<Node>, conn: Arc<PeerConn>, carried: PeerResum
             .killed(Killed::NoResume, ids.len() as u64);
         return;
     }
-
-    restore_udp(&node, &conn, carried.udp);
 
     let mut tasks = Vec::new();
     for flow in carried.flows {
@@ -589,6 +597,7 @@ async fn run_resumed(
     conn.metrics.streams_open.fetch_add(1, Relaxed);
     conn.metrics.streams_total.fetch_add(1, Relaxed);
 
+    let _ = socket2::SockRef::from(&flow.tcp).set_linger(None);
     let outcome = relay_stream(
         flow.tcp,
         send,
@@ -621,7 +630,7 @@ async fn run_resumed(
 }
 
 /// Carried UDP flows are soft state on both ends: anything that fails here re-announces itself.
-fn restore_udp(node: &Arc<Node>, conn: &Arc<PeerConn>, udp: CarriedUdp) {
+pub fn restore_udp(node: &Arc<Node>, conn: &Arc<PeerConn>, udp: CarriedUdp) {
     let now = std::time::Instant::now();
     let mut restored = 0;
 
@@ -741,6 +750,7 @@ pub fn claim(node: &Arc<Node>, peer: &uuid::Uuid, claimed: &[u64]) {
 
     node.restart.counters.killed(Killed::Unmatched, n);
 
-    node.gate.resume_peer(peer);
+    // dial block first: a connection the gate releases may need to dial
     node.peers.unsuppress_dial(peer);
+    node.gate.resume_peer(peer);
 }

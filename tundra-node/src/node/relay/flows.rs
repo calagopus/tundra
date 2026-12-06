@@ -139,6 +139,21 @@ impl TcpFlows {
         Ok(self.install(id, side, src_server, dst_server, dst_port))
     }
 
+    /// A fresh connection's counter starts at the bottom of the id space, where the relays
+    /// carried from the previous connection live until they are restored.
+    pub fn skip_past(&mut self, carried: &[u64]) {
+        let Some(highest) = carried
+            .iter()
+            .copied()
+            .filter(|id| self.parity.matches(*id))
+            .max()
+        else {
+            return;
+        };
+
+        self.next = self.next.max(highest.wrapping_add(2));
+    }
+
     /// The id must fall in the peer's half of the id space, or the peer could collide with
     /// a relay this node opened and steer its bytes.
     pub fn adopt(
@@ -307,6 +322,39 @@ mod tests {
         let (mine, _) = t.restore(0, Side::Frontend, u(1), u(2), 80, 0, 0).unwrap();
         assert_eq!(mine.id, 0);
         assert_ne!(open(&mut t).unwrap(), 0);
+    }
+
+    #[test]
+    fn skip_past_keeps_fresh_ids_clear_of_every_carried_relay_after_a_restart() {
+        let carried = [0, 1, 2, 3];
+        let mut t = table(Parity::Even);
+        t.skip_past(&carried);
+        assert_eq!(t.len(), 0);
+
+        t.restore(1, Side::Frontend, u(1), u(2), 80, 0, 0).unwrap();
+        t.restore(2, Side::Frontend, u(1), u(2), 80, 0, 0).unwrap();
+
+        let opened: Vec<_> = (0..2).map(|_| open(&mut t).unwrap()).collect();
+        assert!(opened.iter().all(|id| id.is_multiple_of(2)));
+        assert!(opened.iter().all(|id| !carried.contains(id)));
+        assert_ne!(opened[0], opened[1]);
+        assert_eq!(open(&mut t), Err(FlowError::Full(4)));
+        assert_eq!(t.len(), 4);
+    }
+
+    #[test]
+    fn a_later_skip_past_with_lower_or_foreign_ids_never_pulls_the_counter_back() {
+        let mut control = table(Parity::Even);
+        control.skip_past(&[0, 1, 2, 3]);
+
+        let mut t = table(Parity::Even);
+        t.skip_past(&[0, 1, 2, 3]);
+        t.skip_past(&[0, 5, 7]);
+        assert_eq!(t.len(), 0);
+
+        let next = open(&mut t).unwrap();
+        assert_eq!(next, open(&mut control).unwrap());
+        assert!(next > 2);
     }
 
     // TcpFlowGuard

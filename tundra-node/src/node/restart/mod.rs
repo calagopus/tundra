@@ -151,6 +151,9 @@ pub struct Handover {
 
     pub counters: Counters,
     in_flight: AtomicBool,
+    /// Set only by the image about to exec: a dial from it would land after the peer parked
+    /// our relays, and a Hello without a resume intent makes the peer discard them.
+    handing_over: AtomicBool,
     /// No `Instant` survives the exec, and the pause this measures spans it.
     triggered_unix_ms: AtomicU64,
     pending: parking_lot::Mutex<Report>,
@@ -175,6 +178,7 @@ impl Handover {
             peer_resume_timeout,
             counters: Counters::default(),
             in_flight: AtomicBool::new(false),
+            handing_over: AtomicBool::new(false),
             triggered_unix_ms: AtomicU64::new(0),
             pending: parking_lot::Mutex::new(Report::default()),
             last: parking_lot::Mutex::new(None),
@@ -214,6 +218,21 @@ impl Handover {
     #[inline]
     pub fn is_in_flight(&self) -> bool {
         self.in_flight.load(Relaxed)
+    }
+
+    #[inline]
+    pub fn peer_resume_timeout(&self) -> Duration {
+        self.peer_resume_timeout
+    }
+
+    #[inline]
+    pub fn set_handing_over(&self, handing_over: bool) {
+        self.handing_over.store(handing_over, Relaxed);
+    }
+
+    #[inline]
+    pub fn is_handing_over(&self) -> bool {
+        self.handing_over.load(Relaxed)
     }
 
     pub fn record(&self, report: Report) {
@@ -431,6 +450,7 @@ mod tests {
             Parity::Even,
             now + Duration::from_secs(30),
             Vec::new(),
+            resume::CarriedUdp::default(),
         );
         peers.suppress_dial(peer);
         gate.pause_peer(peer);

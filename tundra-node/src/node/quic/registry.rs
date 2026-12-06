@@ -86,6 +86,7 @@ pub struct PeerRegistry {
     local: uuid::Uuid,
     live: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<PeerConn>>>,
     dialing: parking_lot::Mutex<HashSet<uuid::Uuid>>,
+    dial_done: tokio::sync::Notify,
     suppressed: parking_lot::Mutex<HashSet<uuid::Uuid>>,
 }
 
@@ -96,6 +97,7 @@ impl PeerRegistry {
             local,
             live: parking_lot::Mutex::new(HashMap::new()),
             dialing: parking_lot::Mutex::new(HashSet::new()),
+            dial_done: tokio::sync::Notify::new(),
             suppressed: parking_lot::Mutex::new(HashSet::new()),
         }
     }
@@ -139,6 +141,18 @@ impl PeerRegistry {
     #[inline]
     pub fn end_dial(&self, peer: &uuid::Uuid) {
         self.dialing.lock().remove(peer);
+        self.dial_done.notify_waiters();
+    }
+
+    #[inline]
+    pub fn is_dialing(&self, peer: &uuid::Uuid) -> bool {
+        self.dialing.lock().contains(peer)
+    }
+
+    /// Enable it before checking `is_dialing`, or an `end_dial` in between is a lost wakeup.
+    #[inline]
+    pub fn dial_finished(&self) -> tokio::sync::futures::Notified<'_> {
+        self.dial_done.notified()
     }
 
     pub fn install(&self, candidate: Arc<PeerConn>) -> Install {

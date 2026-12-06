@@ -591,7 +591,7 @@ mod tests {
         let forged = jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(pubkey.as_bytes()),
+            &EncodingKey::from_secret(pubkey.as_bytes()).unwrap(),
         )
         .unwrap();
 

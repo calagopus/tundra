@@ -3,15 +3,16 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
-use tundra_common::jwt;
+use tundra_common::{hash::Hash32, jwt};
 
 pub const MIN_REMAINING: u64 = 60;
 
 const DIR: &str = "tokens";
 
+/// A token is bound to the certificate it was issued for, which changes on every re-CSR.
 #[inline]
-fn is_usable(cached: &Cached, now: u64) -> bool {
-    cached.exp.saturating_sub(now) >= MIN_REMAINING
+fn is_usable(cached: &Cached, now: u64, cert: &Hash32) -> bool {
+    cached.cert == *cert && cached.exp.saturating_sub(now) >= MIN_REMAINING
 }
 
 fn write_private(path: &Path, body: &[u8]) -> Result<(), std::io::Error> {
@@ -34,16 +35,18 @@ fn write_private(path: &Path, body: &[u8]) -> Result<(), std::io::Error> {
 struct Cached {
     jwt: String,
     exp: u64,
+    cert: Hash32,
 }
 
 #[derive(Debug)]
 pub struct TokenStore {
     dir: PathBuf,
+    cert: Hash32,
     mem: parking_lot::Mutex<HashMap<uuid::Uuid, Cached>>,
 }
 
 impl TokenStore {
-    pub fn new(data_dir: &Path) -> Self {
+    pub fn new(data_dir: &Path, cert: Hash32) -> Self {
         let dir = data_dir.join(DIR);
         if let Err(err) = std::fs::create_dir_all(&dir) {
             tracing::debug!(
@@ -55,6 +58,7 @@ impl TokenStore {
 
         Self {
             dir,
+            cert,
             mem: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -72,6 +76,7 @@ impl TokenStore {
         let cached = Cached {
             jwt: token.to_owned(),
             exp,
+            cert: self.cert,
         };
 
         if let Ok(body) = serde_json::to_vec(&cached) {
@@ -90,13 +95,18 @@ impl TokenStore {
     }
 
     pub fn get(&self, peer: &uuid::Uuid, now: u64) -> Option<String> {
-        if let Some(hit) = self.mem.lock().get(peer).filter(|c| is_usable(c, now)) {
+        if let Some(hit) = self
+            .mem
+            .lock()
+            .get(peer)
+            .filter(|c| is_usable(c, now, &self.cert))
+        {
             return Some(hit.jwt.clone());
         }
 
         let body = std::fs::read(self.path(peer)).ok()?;
         let cached: Cached = serde_json::from_slice(&body).ok()?;
-        if !is_usable(&cached, now) {
+        if !is_usable(&cached, now, &self.cert) {
             return None;
         }
 
@@ -106,8 +116,7 @@ impl TokenStore {
         Some(jwt)
     }
 
-    #[cfg(test)]
-    fn forget(&self, peer: &uuid::Uuid) {
+    pub fn forget(&self, peer: &uuid::Uuid) {
         self.mem.lock().remove(peer);
         let _ = std::fs::remove_file(self.path(peer));
     }
@@ -142,7 +151,7 @@ mod tests {
             std::thread::current().id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        (TokenStore::new(&dir), dir)
+        (TokenStore::new(&dir, sha256(b"c")), dir)
     }
 
     // TokenStore
@@ -153,7 +162,7 @@ mod tests {
         let peer = uuid::Uuid::from_u128(9);
         a.store(&peer, &token(1000));
 
-        let b = TokenStore::new(&dir);
+        let b = TokenStore::new(&dir, sha256(b"c"));
         assert_eq!(b.get(&peer, 1000).as_deref(), Some(token(1000).as_str()));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -182,6 +191,33 @@ mod tests {
     }
 
     #[test]
+    fn token_store_misses_a_token_stored_under_another_cert_until_it_stores_its_own() {
+        let (a, dir) = store();
+        let peer = uuid::Uuid::from_u128(9);
+        a.store(&peer, &token(1000));
+
+        let b = TokenStore::new(&dir, sha256(b"other"));
+        assert!(b.get(&peer, 1000).is_none());
+
+        b.store(&peer, &token(2000));
+        assert_eq!(b.get(&peer, 2000).as_deref(), Some(token(2000).as_str()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn token_store_misses_a_legacy_file_without_a_cert() {
+        let (s, dir) = store();
+        let peer = uuid::Uuid::from_u128(9);
+        std::fs::create_dir_all(s.path(&peer).parent().unwrap()).unwrap();
+        let legacy = serde_json::json!({ "jwt": token(1000), "exp": 1000 + TOKEN_TTL_SECS });
+        std::fs::write(s.path(&peer), legacy.to_string()).unwrap();
+
+        let fresh = TokenStore::new(&dir, sha256(b"c"));
+        assert!(fresh.get(&peer, 1000).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn forget_clears_both_the_memory_and_the_disk_copy() {
         let (s, dir) = store();
         let peer = uuid::Uuid::from_u128(9);
@@ -189,7 +225,11 @@ mod tests {
         s.forget(&peer);
 
         assert!(s.get(&peer, 1000).is_none());
-        assert!(TokenStore::new(&dir).get(&peer, 1000).is_none());
+        assert!(
+            TokenStore::new(&dir, sha256(b"c"))
+                .get(&peer, 1000)
+                .is_none()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

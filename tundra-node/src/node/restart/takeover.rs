@@ -8,6 +8,7 @@ use crate::node::{
         drain::{PeerDrain, PeerOutcomeKind, drain_peer},
         exec::{Carrier, close_raw, exec, restore_cloexec, stage},
         frozen::FrozenFlow,
+        resume::CarriedUdp,
         unix_millis,
     },
 };
@@ -21,6 +22,7 @@ pub async fn run(node: Arc<Node>) {
     if !node.restart.begin() {
         return;
     }
+    node.restart.set_handing_over(true);
 
     node.restart.mark_triggered(unix_millis());
     tracing::info!(
@@ -118,19 +120,25 @@ fn build(node: &Arc<Node>, drained: Vec<PeerDrain>) -> Option<Staged> {
     let mut peers = Vec::new();
     let mut tcp_flows = Vec::new();
     let mut held = Vec::new();
+    let mut udp = Vec::new();
     let mut carried_bytes = 0usize;
 
     // a peer with nothing to resume would otherwise be dialled with the frontends held shut
     let mut all: Vec<(uuid::Uuid, FrozenFlow)> = drained
         .into_iter()
-        .filter(|d| !d.flows.is_empty())
-        .inspect(|d| {
-            peers.push(PeerRec {
-                peer: d.peer,
-                parity_even: d.parity_even,
-            })
+        .filter(|d| !d.flows.is_empty() || !d.udp.is_empty())
+        .flat_map(|d| {
+            let PeerDrain {
+                peer,
+                parity_even,
+                flows,
+                udp: carried,
+                ..
+            } = d;
+            peers.push(PeerRec { peer, parity_even });
+            udp.push((peer, carried));
+            flows.into_iter().map(move |f| (peer, f))
         })
-        .flat_map(|d| d.flows.into_iter().map(move |f| (d.peer, f)))
         .collect();
     // sorted so the budget cut below is deterministic rather than a hash order
     all.sort_by_key(|(peer, flow)| (*peer, flow.id));
@@ -154,6 +162,9 @@ fn build(node: &Arc<Node>, drained: Vec<PeerDrain>) -> Option<Staged> {
             node.restart.counters.killed(Killed::Anomaly, 1);
             continue;
         };
+        // the option lives on the socket, so it holds in the next image until the relay is
+        // re-attached: a next image that dies first resets the relay instead of closing it
+        let _ = socket2::SockRef::from(&flow.tcp).set_linger(Some(std::time::Duration::ZERO));
 
         carried_bytes += flow.carried_bytes();
         tcp_flows.push(TcpFlowRec {
@@ -174,7 +185,7 @@ fn build(node: &Arc<Node>, drained: Vec<PeerDrain>) -> Option<Staged> {
     }
 
     let frontends = carry_frontends(node, &mut carrier);
-    let (udp_egress, udp_ingress) = carry_udp(node, &peers, &mut carrier);
+    let (udp_egress, udp_ingress) = carry_udp(udp, &mut carrier);
 
     let blob = Blob {
         old_instance: node.restart.instance_id,
@@ -239,51 +250,22 @@ fn carry_frontends(node: &Arc<Node>, carrier: &mut Carrier) -> Vec<FrontendRec> 
         .collect()
 }
 
-// only peers with a `PeerRec` are dialled back and resumed; anyone else's records would be
-// carried across the exec just for `rebuild` to close them, so their soft state stays put
 fn carry_udp(
-    node: &Arc<Node>,
-    peers: &[PeerRec],
+    udp: Vec<(uuid::Uuid, CarriedUdp)>,
     carrier: &mut Carrier,
 ) -> (Vec<UdpEgressRec>, Vec<UdpIngressRec>) {
     let mut egress = Vec::new();
     let mut ingress = Vec::new();
 
-    for peer in node.peers.connected() {
-        if !peers.iter().any(|p| p.peer == peer) {
-            continue;
-        }
-        let Some(conn) = node.peers.get(&peer) else {
-            continue;
-        };
+    for (_, carried) in udp {
+        egress.extend(carried.egress);
 
-        let mut tables = conn.udp.lock();
-
-        for flow in tables.egress.drain_where(|_, _| true) {
-            let (frontend_id, client) = flow.key;
-            egress.push(UdpEgressRec {
-                flow_id: flow.id,
-                peer,
-                frontend_id,
-                client,
-                src_server: flow.value.src_server,
-                dst_server: flow.value.dst_server,
-                dst_port: flow.value.dst_port,
-            });
-        }
-
-        for flow in tables.ingress.drain_where(|_, _| true) {
-            let Ok(fd) = carrier.carry(flow.value.socket.as_raw_fd()) else {
+        for (mut rec, socket) in carried.ingress {
+            let Ok(fd) = carrier.carry(socket.as_raw_fd()) else {
                 continue;
             };
-            ingress.push(UdpIngressRec {
-                fd,
-                flow_id: flow.id,
-                peer,
-                src_server: flow.value.src_server,
-                dst_server: flow.value.dst_server,
-                dst_port: flow.value.dst_port,
-            });
+            rec.fd = fd;
+            ingress.push(rec);
         }
     }
 
@@ -382,6 +364,7 @@ fn abandon(node: &Arc<Node>, why: &str) {
         }
     }
 
+    node.restart.set_handing_over(false);
     node.gate.resume_all();
     node.restart.with_pending(|report| {
         let mut report = std::mem::take(report);

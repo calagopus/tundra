@@ -1,6 +1,9 @@
-use crate::node::relay::{
-    flows::Side,
-    tcp::{Frozen, kill_socket},
+use crate::node::{
+    relay::{
+        flows::Side,
+        tcp::{Frozen, kill_socket},
+    },
+    restart::resume::CarriedUdp,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -99,6 +102,8 @@ pub struct FrozenPeer {
     pub parity: Parity,
     pub deadline: Instant,
     pub flows: HashMap<u64, FrozenFlow>,
+    /// Restored before the resumed connection is visible, so no new flow can take a key first.
+    pub udp: CarriedUdp,
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +118,7 @@ impl FrozenStore {
         parity: Parity,
         deadline: Instant,
         flows: Vec<FrozenFlow>,
+        udp: CarriedUdp,
     ) {
         let flows = flows.into_iter().map(|f| (f.id, f)).collect();
         let displaced = self.peers.lock().insert(
@@ -121,6 +127,7 @@ impl FrozenStore {
                 parity,
                 deadline,
                 flows,
+                udp,
             },
         );
         if let Some(old) = displaced {
@@ -131,6 +138,15 @@ impl FrozenStore {
     #[inline]
     pub fn take(&self, peer: &uuid::Uuid) -> Option<FrozenPeer> {
         self.peers.lock().remove(peer)
+    }
+
+    #[inline]
+    pub fn take_udp(&self, peer: &uuid::Uuid) -> CarriedUdp {
+        self.peers
+            .lock()
+            .get_mut(peer)
+            .map(|p| std::mem::take(&mut p.udp))
+            .unwrap_or_default()
     }
 
     /// The resume announcement and the streams it covers race on separate QUIC streams.
@@ -246,6 +262,7 @@ mod tests {
                 Parity::Even,
                 deadline,
                 vec![flow(0).await, flow(2).await],
+                CarriedUdp::default(),
             );
 
             assert_eq!(store.parity_of(&PEER), Some(Parity::Even));
@@ -268,12 +285,14 @@ mod tests {
                 Parity::Even,
                 now + Duration::from_secs(30),
                 vec![flow(0).await],
+                CarriedUdp::default(),
             );
             store.park(
                 uuid::Uuid::from_u128(10),
                 Parity::Odd,
                 now + Duration::from_secs(1),
                 vec![flow(1).await, flow(3).await],
+                CarriedUdp::default(),
             );
 
             assert_eq!(store.reap(now), (Vec::new(), 0));
@@ -298,6 +317,7 @@ mod tests {
                 Parity::Even,
                 Instant::now() + Duration::from_secs(30),
                 vec![flow(0).await],
+                CarriedUdp::default(),
             );
             assert_eq!(store.discard(&PEER, "cold start"), 1);
             assert_eq!(store.discard(&PEER, "cold start"), 0);
@@ -316,6 +336,7 @@ mod tests {
                     .into_iter()
                     .map(|f| (f.id, f))
                     .collect(),
+                udp: CarriedUdp::default(),
             };
 
             let dropped = split_unclaimed(&mut held, &HashSet::from([0, 4]));

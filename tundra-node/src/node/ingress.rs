@@ -110,6 +110,9 @@ pub async fn control_loop(node: Arc<Node>, conn: Arc<PeerConn>, mut recv: quinn:
             ControlMsg::FlowUnknown { flow_id } => flow_unknown(&conn, flow_id),
             ControlMsg::DrainStart { flows, last } => {
                 if conn.begin_drain() {
+                    // before serve_drain is even scheduled: a connection accepted for this
+                    // peer from here on could only be opened into a draining connection
+                    node.gate.pause_peer(conn.peer);
                     tracing::info!(
                         peer = %conn.peer,
                         "the peer is restarting, draining"
@@ -176,6 +179,7 @@ fn resume_flows(node: &Arc<Node>, conn: &Arc<PeerConn>, flows: Vec<u64>, last: b
     match step {
         ClaimStep::Partial => true,
         ClaimStep::Complete(all) => {
+            conn.tcp.lock().skip_past(&all);
             crate::node::restart::resume::claim(node, &conn.peer, &all);
             true
         }
@@ -664,16 +668,31 @@ async fn inbound_stream(
         return Ok(());
     };
 
-    let registered = conn.tcp.lock().adopt(
-        open.flow_id,
-        Side::Ingress,
-        open.src_server,
-        open.dst_server,
-        open.dst_port,
-    );
+    // checked under the lock freeze_all snapshots with, so a relay is either frozen or refused
+    let registered = {
+        let mut tcp = conn.tcp.lock();
+        (!conn.is_draining()).then(|| {
+            tcp.adopt(
+                open.flow_id,
+                Side::Ingress,
+                open.src_server,
+                open.dst_server,
+                open.dst_port,
+            )
+        })
+    };
     let (flow, ctl) = match registered {
-        Ok(pair) => pair,
-        Err(err) => {
+        Some(Ok(pair)) => pair,
+        None => {
+            tracing::debug!(
+                peer = %conn.peer,
+                flow = open.flow_id,
+                "refusing a relay, the connection began draining"
+            );
+            reject(StreamCode::Unavailable, &mut send, &mut recv);
+            return Ok(());
+        }
+        Some(Err(err)) => {
             tracing::debug!(
                 peer = %conn.peer,
                 flow = open.flow_id,

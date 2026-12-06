@@ -3,7 +3,7 @@ use crate::node::{
     frontend::binder::Kind,
     ingress::{DIAL_TIMEOUT, dial_target},
     plan::{FrontendKey, desired_frontends},
-    quic::conn::write_frame,
+    quic::conn::{PeerConn, write_frame},
     relay::{
         flows::{Side, TcpFlowGuard},
         tcp::{ByteCounters, Outcome, Prelude, relay_local, relay_stream},
@@ -41,6 +41,7 @@ const LOCAL_UDP_IDLE: Duration = Duration::from_secs(60);
 const LOCAL_UDP_GC: Duration = Duration::from_secs(10);
 const MAX_LOCAL_FLOWS: usize = 512;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+const DRAIN_RETRY: Duration = Duration::from_millis(50);
 
 static FRONTEND_IDS: AtomicU64 = AtomicU64::new(0);
 
@@ -292,6 +293,9 @@ async fn tcp_loop(
         }
 
         tokio::select! {
+            biased;
+
+            Ok(()) = gate.changed() => {}
             accepted = listener.accept() => match accepted {
                 Ok((tcp, from)) => {
                     tokio::spawn({
@@ -403,44 +407,72 @@ async fn egress_tcp(node: Arc<Node>, key: FrontendKey, tcp: TcpStream, from: Soc
         return;
     }
 
-    let Some(conn) = node.ensure_peer(dst.node_uuid).await else {
-        tracing::debug!(
-            peer = %dst.node_uuid,
-            from = %from,
-            "no connection to the destination node"
-        );
-        return;
-    };
+    // a connection that drains under us is waited out rather than dropped: the peer side
+    // holds its gate until the replacement is up, so the relay opens on that one instead
+    let deadline = Instant::now() + node.restart.peer_resume_timeout();
+    let mut drained: Option<Arc<PeerConn>> = None;
+    let (conn, _permit, flow, ctl) = loop {
+        let found = node
+            .wait_peer(dst.node_uuid)
+            .await
+            .filter(|c| !drained.as_ref().is_some_and(|old| Arc::ptr_eq(old, c)));
+        let Some(conn) = found else {
+            if drained.is_none() || Instant::now() >= deadline {
+                tracing::debug!(
+                    peer = %dst.node_uuid,
+                    from = %from,
+                    "no connection to the destination node"
+                );
+                return;
+            }
+            tokio::time::sleep(DRAIN_RETRY).await;
+            continue;
+        };
 
-    if conn.is_draining() {
-        tracing::debug!(
-            peer = %conn.peer,
-            "not opening a relay into a draining connection"
-        );
-        return;
-    }
-
-    let Ok(_permit) = Arc::clone(&conn.stream_slots).try_acquire_owned() else {
-        tracing::warn!(
-            peer = %conn.peer,
-            "stream budget exhausted, refusing a connection"
-        );
-        return;
-    };
-
-    let registered = conn
-        .tcp
-        .lock()
-        .open(Side::Frontend, key.src_server, key.dst_server, key.port);
-    let (flow, ctl) = match registered {
-        Ok(pair) => pair,
-        Err(err) => {
+        let Ok(permit) = Arc::clone(&conn.stream_slots).try_acquire_owned() else {
             tracing::warn!(
                 peer = %conn.peer,
-                "failed to register an outbound relay flow: {}",
-                err
+                "stream budget exhausted, refusing a connection"
             );
             return;
+        };
+
+        // checked under the lock freeze_all snapshots with, so a relay is either frozen or
+        // never opened on this connection
+        let registered = {
+            let mut tcp = conn.tcp.lock();
+            (!conn.is_draining())
+                .then(|| tcp.open(Side::Frontend, key.src_server, key.dst_server, key.port))
+        };
+        match registered {
+            Some(Ok((flow, ctl))) => break (conn, permit, flow, ctl),
+            Some(Err(err)) => {
+                tracing::warn!(
+                    peer = %conn.peer,
+                    "failed to register an outbound relay flow: {}",
+                    err
+                );
+                return;
+            }
+            None => {
+                drop(permit);
+                let settled = tokio::time::timeout_at(deadline.into(), async {
+                    let mut gate = node.gate.subscribe();
+                    tokio::join!(
+                        node.gate.wait_open(&conn.peer, &mut gate),
+                        conn.conn.closed()
+                    );
+                })
+                .await;
+                if settled.is_err() {
+                    tracing::debug!(
+                        peer = %conn.peer,
+                        "gave up waiting for a draining connection to be replaced"
+                    );
+                    return;
+                }
+                drained = Some(conn);
+            }
         }
     };
 
@@ -589,6 +621,10 @@ async fn egress_udp(
 
     if dst.node_uuid == node.uuid {
         local_udp(node, key, replies, from, payload, local).await;
+        return;
+    }
+
+    if node.gate.paused(&dst.node_uuid) {
         return;
     }
 
@@ -748,7 +784,18 @@ async fn local_udp_reader(
     metrics: Arc<crate::metrics::Metrics>,
 ) {
     let mut buf = vec![0; UDP_RECV_BUF];
-    while let Ok(n) = socket.recv(&mut buf).await {
+    loop {
+        let n = match socket.recv(&mut buf).await {
+            Ok(n) => n,
+            Err(err) => {
+                tracing::debug!(
+                    client = %client,
+                    "local backend socket error: {:?}",
+                    err
+                );
+                continue;
+            }
+        };
         let Some(payload) = buf.get(..n) else {
             continue;
         };

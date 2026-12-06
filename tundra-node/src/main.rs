@@ -30,6 +30,7 @@ const BOOTSTRAP_RETRY: Duration = Duration::from_secs(5);
 const BOOTSTRAP_RETRY_MAX: Duration = Duration::from_secs(60);
 const WANTED_NOFILE: u64 = 64 * 1024;
 const DOCKER_EVENTS_RETRY: Duration = Duration::from_secs(2);
+const IDENTITY_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[cfg(target_os = "linux")]
 #[global_allocator]
@@ -97,16 +98,7 @@ async fn main() -> Result<(), anyhow::Error> {
     )?);
 
     let identity = match &inherited {
-        Some(inherited) => match Identity::from_disk(&config.data_dir, inherited.node_uuid) {
-            Ok(identity) => identity,
-            Err(err) => {
-                tracing::warn!(
-                    "failed to load a usable identity from disk, bootstrapping from the panel: {:?}",
-                    err
-                );
-                bootstrap(&config, &remote).await?
-            }
-        },
+        Some(inherited) => inherited_identity(&config, &remote, inherited).await?,
         None => bootstrap(&config, &remote).await?,
     };
 
@@ -166,6 +158,9 @@ async fn main() -> Result<(), anyhow::Error> {
         let old_instance = inherited.old_instance;
         node.restart.begin();
         node.seed_index(inherited.snapshot);
+        // the container map is not carried, and until it is filled every inbound relay is
+        // refused for want of a dial target; the first snapshot can land after the peers do
+        node.refresh_containers(&node.index()).await;
         node.gate.pause_all();
         node::frontend::adopt(&node, inherited.frontends, inherited.next_frontend_id);
 
@@ -251,6 +246,64 @@ fn exec_target(config: &NodeConfig) -> Option<std::path::PathBuf> {
     }
 
     resolved
+}
+
+/// A rotation clears our certificate at the panel, and peers refuse one that is not pinned,
+/// so the stored identity is only reused while the panel still holds it. The panel being
+/// unreachable must not hold up the resume, so only an answer that disowns it counts.
+async fn inherited_identity(
+    config: &NodeConfig,
+    remote: &RemoteClient,
+    inherited: &node::restart::resume::Inherited,
+) -> Result<Identity, anyhow::Error> {
+    let identity = match Identity::from_disk(&config.data_dir, inherited.node_uuid) {
+        Ok(identity) => identity,
+        Err(err) => {
+            tracing::warn!(
+                "failed to load a usable identity from disk, bootstrapping from the panel: {:?}",
+                err
+            );
+            return bootstrap(config, remote).await;
+        }
+    };
+
+    let pinned = inherited
+        .snapshot
+        .nodes
+        .iter()
+        .find(|n| n.uuid == identity.uuid)
+        .map(|n| n.cert_sha256);
+    if pinned.is_some_and(|cert| cert != Some(identity.cert_sha256)) {
+        tracing::info!("the last snapshot no longer pins our certificate, bootstrapping");
+        return bootstrap(config, remote).await;
+    }
+
+    match tokio::time::timeout(IDENTITY_CHECK_TIMEOUT, remote.identity()).await {
+        Ok(Ok(assigned))
+            if assigned.uuid == identity.uuid
+                && assigned.cert_sha256 == Some(identity.cert_sha256) =>
+        {
+            Ok(identity)
+        }
+        Ok(Ok(_)) => {
+            tracing::info!("the control plane no longer holds our certificate, bootstrapping");
+            bootstrap(config, remote).await
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                "failed to confirm our certificate with the control plane, keeping it: {:?}",
+                err
+            );
+            Ok(identity)
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = IDENTITY_CHECK_TIMEOUT.as_secs(),
+                "the control plane did not confirm our certificate in time, keeping it"
+            );
+            Ok(identity)
+        }
+    }
 }
 
 async fn bootstrap(config: &NodeConfig, remote: &RemoteClient) -> Result<Identity, anyhow::Error> {

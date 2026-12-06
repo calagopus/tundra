@@ -6,12 +6,16 @@ use crate::node::{
         tcp::{Frozen, kill_frozen},
     },
     restart::{
-        DRAIN_PER_CONNECTION, Killed, MAX_CARRIED_FLOWS, WORST_CASE_PER_FLOW, frozen::FrozenFlow,
+        DRAIN_PER_CONNECTION, Killed, MAX_CARRIED_FLOWS, WORST_CASE_PER_FLOW,
+        blob::{UdpEgressRec, UdpIngressRec},
+        frozen::FrozenFlow,
+        resume::CarriedUdp,
     },
 };
 use std::{
     collections::HashMap,
     io::ErrorKind,
+    os::fd::AsRawFd,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
@@ -45,6 +49,51 @@ pub struct PeerDrain {
     pub outcome: PeerOutcomeKind,
     pub parity_even: bool,
     pub flows: Vec<FrozenFlow>,
+    pub udp: CarriedUdp,
+}
+
+/// Taken before the close, or the connection's supervisor releases them along with it. The
+/// ingress records name the live descriptor until the carrier replaces it with its duplicate.
+pub fn take_udp(conn: &PeerConn) -> CarriedUdp {
+    let mut tables = conn.udp.lock();
+
+    let egress = tables
+        .egress
+        .drain_where(|_, _| true)
+        .into_iter()
+        .map(|flow| {
+            let (frontend_id, client) = flow.key;
+            UdpEgressRec {
+                flow_id: flow.id,
+                peer: conn.peer,
+                frontend_id,
+                client,
+                src_server: flow.value.src_server,
+                dst_server: flow.value.dst_server,
+                dst_port: flow.value.dst_port,
+            }
+        })
+        .collect();
+
+    let ingress = tables
+        .ingress
+        .drain_where(|_, _| true)
+        .into_iter()
+        .map(|flow| {
+            let socket = Arc::clone(&flow.value.socket);
+            let rec = UdpIngressRec {
+                fd: socket.as_raw_fd(),
+                flow_id: flow.id,
+                peer: conn.peer,
+                src_server: flow.value.src_server,
+                dst_server: flow.value.dst_server,
+                dst_port: flow.value.dst_port,
+            };
+            (rec, socket)
+        })
+        .collect();
+
+    CarriedUdp { egress, ingress }
 }
 
 pub async fn drain_peer(node: Arc<Node>, conn: Arc<PeerConn>, budget: Duration) -> PeerDrain {
@@ -55,6 +104,7 @@ pub async fn drain_peer(node: Arc<Node>, conn: Arc<PeerConn>, budget: Duration) 
         outcome,
         parity_even,
         flows: Vec::new(),
+        udp: CarriedUdp::default(),
     };
 
     if !conn.begin_drain() {
@@ -127,14 +177,21 @@ pub async fn drain_peer(node: Arc<Node>, conn: Arc<PeerConn>, budget: Duration) 
         })
         .collect::<Vec<_>>();
 
+    let udp = take_udp(&conn);
     conn.close(CloseCode::Restarting);
-    tracing::info!(peer = %peer, flows = flows.len(), "drained");
+    tracing::info!(
+        peer = %peer,
+        flows = flows.len(),
+        udp_flows = udp.egress.len() + udp.ingress.len(),
+        "drained"
+    );
 
     PeerDrain {
         peer,
         outcome: PeerOutcomeKind::Drained,
         parity_even,
         flows,
+        udp,
     }
 }
 
@@ -148,11 +205,14 @@ pub async fn serve_drain(node: Arc<Node>, conn: Arc<PeerConn>) {
             peer = %peer,
             "a peer began a drain and never finished announcing it"
         );
+        // the pause was taken when the drain began, and nothing is parked to lift it later
+        if node.frozen.parity_of(&peer).is_none() {
+            node.gate.resume_peer(&peer);
+        }
         conn.close(CloseCode::Shutdown);
         return;
     };
 
-    node.gate.pause_peer(peer);
     node.peers.suppress_dial(peer);
 
     let mut frozen = freeze_all(&node, &conn, deadline).await;
@@ -182,6 +242,8 @@ pub async fn serve_drain(node: Arc<Node>, conn: Arc<PeerConn>) {
 
     reconcile(&node, &mut frozen, &theirs, deadline).await;
 
+    // before the completion, since the restarting node closes the connection on receiving it
+    let udp = take_udp(&conn);
     if !post(&conn, ControlMsg::DrainComplete, deadline).await {
         return give_up_serving(&node, &conn, frozen);
     }
@@ -212,6 +274,7 @@ pub async fn serve_drain(node: Arc<Node>, conn: Arc<PeerConn>) {
         conn.parity,
         Instant::now() + node.restart.peer_resume_timeout,
         flows,
+        udp,
     );
 }
 

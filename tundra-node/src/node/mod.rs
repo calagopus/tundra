@@ -16,7 +16,12 @@ use crate::{
             registry::{Install, PeerRegistry, Role, close_loser},
         },
         relay::RelayRegistry,
-        restart::{Handover, Killed, frozen::FrozenStore, gate::AcceptGate, resume::PeerResume},
+        restart::{
+            Handover, Killed,
+            frozen::FrozenStore,
+            gate::AcceptGate,
+            resume::{CarriedUdp, PeerResume},
+        },
         token::TokenStore,
     },
     pinning::CertPins,
@@ -156,7 +161,7 @@ impl Node {
     ) -> Arc<Self> {
         let uuid = identity.uuid;
         *metrics.uuid.lock() = Some(uuid);
-        let tokens = Arc::new(TokenStore::new(&config.data_dir));
+        let tokens = Arc::new(TokenStore::new(&config.data_dir, identity.cert_sha256));
         metrics.attach_restart(Arc::clone(&restart));
 
         Arc::new(Self {
@@ -460,7 +465,7 @@ impl Node {
         if let Some(conn) = self.peers.get(&peer) {
             return Some(conn);
         }
-        if peer == self.uuid {
+        if peer == self.uuid || self.restart.is_handing_over() {
             return None;
         }
         if !self.peers.begin_dial(peer) {
@@ -480,6 +485,29 @@ impl Node {
                 );
                 None
             }
+        }
+    }
+
+    /// Unlike `ensure_peer`, waits out a dial already in flight instead of giving up, for a
+    /// caller holding an accepted connection it would otherwise have to drop.
+    pub async fn wait_peer(self: &Arc<Self>, peer: uuid::Uuid) -> Option<Arc<PeerConn>> {
+        if let Some(conn) = self.ensure_peer(peer).await {
+            return Some(conn);
+        }
+
+        loop {
+            let finished = self.peers.dial_finished();
+            tokio::pin!(finished);
+            finished.as_mut().enable();
+
+            if let Some(conn) = self.peers.get(&peer) {
+                return Some(conn);
+            }
+            if !self.peers.is_dialing(&peer) {
+                return None;
+            }
+
+            finished.await;
         }
     }
 
@@ -531,12 +559,23 @@ impl Node {
             .await
             .context("failed to open the control stream before the timeout")??;
 
+        // a dial that was already in flight when the handover began
+        if self.restart.is_handing_over() {
+            connection.close(
+                CloseCode::Restarting.as_u32().into(),
+                CloseCode::Restarting.reason(),
+            );
+            return Err(anyhow::anyhow!(
+                "this node began handing over during the dial"
+            ));
+        }
+
         let carried = self.carried_parity(&peer);
         let resume = carried.map(|p| ResumeIntent {
             parity_even: p == Parity::Even,
         });
 
-        write_frame(
+        if let Err(err) = write_frame(
             &mut send,
             &ControlMsg::Hello {
                 proto_version: PROTO_VERSION,
@@ -545,7 +584,11 @@ impl Node {
                 resume,
             },
         )
-        .await?;
+        .await
+        {
+            self.forget_refused_token(&peer, &connection);
+            return Err(err);
+        }
 
         let (peer_instance, resume_accepted) = match tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
@@ -561,6 +604,7 @@ impl Node {
                 return Err(anyhow::anyhow!("expected HelloAck, got {other:?}"));
             }
             Ok(Err(err)) => {
+                self.forget_refused_token(&peer, &connection);
                 return Err(err.context(
                         "failed to read HelloAck, a peer on another protocol version cannot answer this",
                     ));
@@ -582,6 +626,11 @@ impl Node {
             }
             (None, _) => parity_for(Role::Initiator),
         };
+        let held_udp = if resume_accepted {
+            self.take_carried_udp(&peer)
+        } else {
+            CarriedUdp::default()
+        };
 
         let (conn, kept) = self.install(
             peer,
@@ -592,6 +641,7 @@ impl Node {
             connection,
             send,
             recv,
+            held_udp,
         );
 
         if kept
@@ -609,6 +659,17 @@ impl Node {
         Ok(conn)
     }
 
+    /// A refused token would otherwise be reused until it nears expiry, minutes after a
+    /// rotation or a panel key change has made it useless.
+    fn forget_refused_token(&self, peer: &uuid::Uuid, connection: &Connection) {
+        if let Some(quinn::ConnectionError::ApplicationClosed(close)) = connection.close_reason()
+            && close.error_code == CloseCode::AuthFailed.as_u32().into()
+        {
+            tracing::info!(peer = %peer, "the peer refused our connect token, dropping it");
+            self.tokens.forget(peer);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn install(
         self: &Arc<Self>,
@@ -620,6 +681,7 @@ impl Node {
         connection: Connection,
         control_send: quinn::SendStream,
         control_recv: quinn::RecvStream,
+        held_udp: CarriedUdp,
     ) -> (Arc<PeerConn>, bool) {
         let metrics = PeerMetrics::new(peer, name, role.to_str(), connection.clone());
         let (tx, rx) = mpsc::channel(CONTROL_QUEUE);
@@ -646,6 +708,8 @@ impl Node {
             conn.close(CloseCode::Revoked);
             return (conn, false);
         }
+
+        crate::node::restart::resume::restore_udp(self, &conn, held_udp);
 
         let kept = match self.peers.install(Arc::clone(&conn)) {
             Install::Installed { displaced } => {
@@ -802,6 +866,15 @@ impl Node {
 
     pub fn take_carried(&self, peer: &uuid::Uuid) -> Option<PeerResume> {
         self.carried.lock().remove(peer)
+    }
+
+    #[inline]
+    pub fn take_carried_udp(&self, peer: &uuid::Uuid) -> CarriedUdp {
+        self.carried
+            .lock()
+            .get_mut(peer)
+            .map(|c| std::mem::take(&mut c.udp))
+            .unwrap_or_default()
     }
 
     pub fn carried_peers(&self) -> Vec<uuid::Uuid> {
@@ -1099,6 +1172,11 @@ async fn accept_one(node: &Arc<Node>, incoming: quinn::Incoming) -> Result<(), a
     }
 
     let (resume_accepted, parity) = settle_resume(node, &peer, resume);
+    let held_udp = if resume_accepted {
+        node.frozen.take_udp(&peer)
+    } else {
+        CarriedUdp::default()
+    };
     write_frame(
         &mut send,
         &ControlMsg::HelloAck {
@@ -1117,6 +1195,7 @@ async fn accept_one(node: &Arc<Node>, incoming: quinn::Incoming) -> Result<(), a
         connection,
         send,
         recv,
+        held_udp,
     );
     conn.touch_auth();
 
@@ -1169,8 +1248,8 @@ fn settle_resume(
                 .killed(Killed::Unmatched, killed as u64);
         }
 
-        node.gate.resume_peer(peer);
         node.peers.unsuppress_dial(peer);
+        node.gate.resume_peer(peer);
         return (false, fallback);
     };
 
@@ -1180,8 +1259,8 @@ fn settle_resume(
             peer = %peer,
             "refusing a resume, nothing is frozen for this peer"
         );
-        node.gate.resume_peer(peer);
         node.peers.unsuppress_dial(peer);
+        node.gate.resume_peer(peer);
         return (false, fallback);
     };
 
@@ -1196,8 +1275,8 @@ fn settle_resume(
             "refusing a resume, the id spaces do not complement"
         );
         node.restart.counters.killed(Killed::Anomaly, killed as u64);
-        node.gate.resume_peer(peer);
         node.peers.unsuppress_dial(peer);
+        node.gate.resume_peer(peer);
         return (false, fallback);
     }
 
