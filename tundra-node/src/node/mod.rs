@@ -141,6 +141,7 @@ pub struct Node {
     applied_any: AtomicBool,
 
     endpoint: OnceLock<Endpoint>,
+    ipv6_client: tokio::sync::OnceCell<Endpoint>,
     refresh_tx: mpsc::Sender<()>,
     link_up_since: parking_lot::Mutex<Option<Instant>>,
     path_rtt: parking_lot::Mutex<HashMap<uuid::Uuid, (Duration, IpAddr)>>,
@@ -190,6 +191,7 @@ impl Node {
             epoch: AtomicU64::new(0),
             applied_any: AtomicBool::new(false),
             endpoint: OnceLock::new(),
+            ipv6_client: tokio::sync::OnceCell::new(),
             refresh_tx,
             link_up_since: parking_lot::Mutex::new(None),
             path_rtt: parking_lot::Mutex::new(HashMap::new()),
@@ -518,15 +520,12 @@ impl Node {
             return Err(anyhow::anyhow!("peer has no certificate on file"));
         }
 
-        let addr = crate::net::lookup_host(&entry.host, entry.tunnel_port)
+        let addrs = crate::net::lookup_host(&entry.host, entry.tunnel_port)
             .await
             .context(format!(
                 "failed to resolve {}:{}",
                 entry.host, entry.tunnel_port
-            ))?
-            .into_iter()
-            .next()
-            .context("host resolved to nothing")?;
+            ))?;
 
         let token = self
             .connect_token(&peer)
@@ -540,18 +539,8 @@ impl Node {
             peer,
             self.rtt_hint(&peer),
         )?;
-        let server_name = Identity::dns_name_of(&peer);
-
-        tracing::info!(
-            peer = %peer,
-            addr = %addr,
-            "dialing"
-        );
-        let connection = self
-            .endpoint()
-            .connect_with(config, addr, &server_name)?
-            .await
-            .context("failed to complete the quic handshake")?;
+        let connection =
+            quic::connect(self.endpoint(), &self.ipv6_client, peer, config, &addrs).await?;
 
         check_alpn(&connection)?;
 
