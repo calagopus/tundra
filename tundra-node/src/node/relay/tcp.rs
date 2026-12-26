@@ -607,7 +607,16 @@ mod tests {
                 let _ = app.write_all(&payload).await;
                 app
             });
-            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            // the harness already spent one byte of the window
+            let stalled = u64::from(crate::node::quic::STREAM_RECEIVE_WINDOW) - 1;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while h.flow.written.load(Relaxed) < stalled {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
 
             h.flow.freeze();
             let frozen = tokio::time::timeout(Duration::from_secs(5), h.flow.claim().unwrap())
