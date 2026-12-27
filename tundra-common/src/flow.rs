@@ -148,6 +148,18 @@ impl<K: Eq + Hash + Clone, V> FlowTable<K, V> {
         Ok(())
     }
 
+    #[inline]
+    pub fn next_id(&self) -> u64 {
+        self.next
+    }
+
+    /// The peer can hold a flow this side has already dropped, so a table that replaces another
+    /// on a resumed connection continues its ids rather than starting over.
+    #[inline]
+    pub fn skip_to(&mut self, next: u64) {
+        self.next = self.next.max(next);
+    }
+
     fn alloc(&mut self) -> Result<u64, FlowError> {
         if self.by_id.len() >= self.capacity {
             self.rejected_total += 1;
@@ -526,6 +538,28 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert!(t.by_key(&addr(0), now).is_none());
         assert!(t.by_key(&addr(1), now).is_some());
+    }
+
+    #[test]
+    fn a_replacement_table_never_reissues_an_id_the_old_one_handed_out() {
+        let now = Instant::now();
+        let mut old = table(Parity::Even);
+        let issued: Vec<_> = (0..3).map(|i| old.open(addr(i), 0, now).unwrap()).collect();
+        old.remove(issued[2]);
+
+        let mut new = table(Parity::Even);
+        new.skip_to(old.next_id());
+        for i in 0..3 {
+            assert!(!issued.contains(&new.open(addr(i), 0, now).unwrap()));
+        }
+    }
+
+    #[test]
+    fn skipping_to_a_lower_id_never_moves_the_table_back() {
+        let mut t = table(Parity::Even);
+        t.skip_to(100);
+        t.skip_to(50);
+        assert_eq!(t.next_id(), 100);
     }
 
     // UnknownFlowLimiter

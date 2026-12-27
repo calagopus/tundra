@@ -1,6 +1,7 @@
 use crate::node::{
     Node,
     frontend::binder::Kind,
+    ingress::dial_target,
     plan::FrontendKey,
     quic::conn::{HANDSHAKE_TIMEOUT, PeerConn, read_frame, write_frame},
     relay::{
@@ -49,6 +50,7 @@ pub struct AdoptedFrontend {
 pub struct CarriedUdp {
     pub egress: Vec<UdpEgressRec>,
     pub ingress: Vec<(UdpIngressRec, Arc<UdpSocket>)>,
+    pub next_id: u64,
 }
 
 impl CarriedUdp {
@@ -119,7 +121,10 @@ fn rebuild(blob: Blob) -> Inherited {
                 PeerResume {
                     parity,
                     flows: Vec::new(),
-                    udp: CarriedUdp::default(),
+                    udp: CarriedUdp {
+                        next_id: (blob.generation << 40) | u64::from(parity == Parity::Odd),
+                        ..Default::default()
+                    },
                 },
             )
         })
@@ -439,7 +444,7 @@ async fn attach(node: Arc<Node>, conn: Arc<PeerConn>, flow: FrozenFlow) {
             tracing::warn!(
                 peer = %conn.peer,
                 flow = flow.id,
-                "the peer refused a resumed relay: {}",
+                "the peer refused a resumed relay: {:?}",
                 err
             );
             flow.kill();
@@ -559,18 +564,21 @@ async fn run_resumed(
         }
     };
 
+    let (src_owner, dst_owner) = match flow.side {
+        Side::Ingress => (conn.peer, node.uuid),
+        Side::Frontend => (node.uuid, conn.peer),
+    };
+
     let _flow_guard = TcpFlowGuard::new(Arc::clone(&conn.tcp), handle);
     let (_relay_guard, cancel) = node.relays.register(
+        src_owner,
+        dst_owner,
         flow.src_server,
         flow.dst_server,
         flow.dst_port,
         Transport::Tcp,
     );
 
-    let (src_owner, dst_owner) = match flow.side {
-        Side::Ingress => (conn.peer, node.uuid),
-        Side::Frontend => (node.uuid, conn.peer),
-    };
     if let Err(code) = admit(
         &node.index(),
         &src_owner,
@@ -634,6 +642,8 @@ pub fn restore_udp(node: &Arc<Node>, conn: &Arc<PeerConn>, udp: CarriedUdp) {
     let now = std::time::Instant::now();
     let mut restored = 0;
 
+    conn.udp.lock().egress.skip_to(udp.next_id);
+
     let index = node.index();
     for (rec, socket) in udp.ingress {
         if admit(
@@ -650,6 +660,12 @@ pub fn restore_udp(node: &Arc<Node>, conn: &Arc<PeerConn>, udp: CarriedUdp) {
             continue;
         }
 
+        let Some(target) = dial_target(node, &rec.dst_server, rec.dst_port)
+            .filter(|target| socket.peer_addr().is_ok_and(|addr| addr == *target))
+        else {
+            continue;
+        };
+
         let reader = tokio::spawn(crate::node::ingress::ingress_reader(
             Arc::clone(conn),
             rec.flow_id,
@@ -665,6 +681,7 @@ pub fn restore_udp(node: &Arc<Node>, conn: &Arc<PeerConn>, udp: CarriedUdp) {
         let flow = crate::node::relay::udp::IngressFlow {
             to_container,
             socket,
+            target,
             src_server: rec.src_server,
             dst_server: rec.dst_server,
             dst_port: rec.dst_port,
@@ -753,4 +770,50 @@ pub fn claim(node: &Arc<Node>, peer: &uuid::Uuid, claimed: &[u64]) {
     // dial block first: a connection the gate releases may need to dial
     node.peers.unsuppress_dial(peer);
     node.gate.resume_peer(peer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::restart::blob::PeerRec;
+    use tundra_common::flow::{FLOW_IDLE_TIMEOUT, MAX_EGRESS_FLOWS_PER_CONN};
+
+    fn seed(parity_even: bool, generation: u64) -> u64 {
+        let peer = uuid::Uuid::from_u128(2);
+        let inherited = rebuild(Blob {
+            old_instance: 7,
+            triggered_unix_ms: 0,
+            generation,
+            node_uuid: uuid::Uuid::from_u128(1),
+            snapshot: Snapshot::empty(),
+            next_frontend_id: 1,
+            peers: vec![PeerRec { peer, parity_even }],
+            frontends: Vec::new(),
+            tcp_flows: Vec::new(),
+            udp_egress: Vec::new(),
+            udp_ingress: Vec::new(),
+        });
+        inherited.peers[&peer].udp.next_id
+    }
+
+    // rebuild
+
+    #[test]
+    fn seeded_flow_ids_keep_the_parity_of_the_peer() {
+        assert!(Parity::Even.matches(seed(true, 1)));
+        assert!(Parity::Odd.matches(seed(false, 1)));
+    }
+
+    #[test]
+    fn each_generation_seeds_above_every_id_the_previous_one_could_issue() {
+        // a full egress table turning over every idle period for 30 days, ids stepping by two
+        const ISSUABLE: u64 = 2
+            * MAX_EGRESS_FLOWS_PER_CONN as u64
+            * (30 * 24 * 60 * 60 / FLOW_IDLE_TIMEOUT.as_secs());
+
+        assert!(seed(true, 1) > ISSUABLE);
+        for generation in [1, 2, 1000] {
+            assert!(seed(true, generation + 1) > seed(true, generation) + ISSUABLE);
+        }
+    }
 }

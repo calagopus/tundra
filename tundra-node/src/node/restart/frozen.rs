@@ -164,6 +164,15 @@ impl FrozenStore {
         }
     }
 
+    pub fn drain_where(&self, mut pred: impl FnMut(&FrozenFlow) -> bool) -> Vec<FrozenFlow> {
+        let mut drained = Vec::new();
+        for held in self.peers.lock().values_mut() {
+            drained.extend(held.flows.extract_if(|_, f| pred(f)).map(|(_, f)| f));
+        }
+
+        drained
+    }
+
     #[inline]
     pub fn parity_of(&self, peer: &uuid::Uuid) -> Option<Parity> {
         self.peers.lock().get(peer).map(|p| p.parity)
@@ -321,6 +330,33 @@ mod tests {
             );
             assert_eq!(store.discard(&PEER, "cold start"), 1);
             assert_eq!(store.discard(&PEER, "cold start"), 0);
+        });
+    }
+
+    #[test]
+    fn drain_where_takes_matches_from_every_peer_and_leaves_the_peers_parked() {
+        tokio_test::block_on(async {
+            let store = FrozenStore::default();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            store.park(
+                PEER,
+                Parity::Even,
+                deadline,
+                vec![flow(0).await, flow(2).await],
+                CarriedUdp::default(),
+            );
+            store.park(
+                uuid::Uuid::from_u128(10),
+                Parity::Even,
+                deadline,
+                vec![flow(0).await],
+                CarriedUdp::default(),
+            );
+
+            assert_eq!(store.drain_where(|f| f.id == 0).len(), 2);
+            assert_eq!(store.flows_held(), 1);
+            assert!(store.take_flow(&PEER, 2).is_some());
+            assert_eq!(store.peers().len(), 2);
         });
     }
 

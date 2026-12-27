@@ -275,7 +275,7 @@ fn carry_udp(
 async fn launch(node: &Arc<Node>, staged: Staged) {
     // same-node short circuits carry no flow id and no peer, and a relay that fails to
     // drain is still running; both must be reset rather than closed gracefully by the exec
-    let reset = node.relays.cancel_where(|_, _, _, _| true);
+    let reset = node.relays.cancel_where(|_| true);
     if reset > 0 {
         tracing::warn!(flows = reset, "resetting relays the handover cannot carry");
         tokio::time::sleep(KILL_GRACE).await;

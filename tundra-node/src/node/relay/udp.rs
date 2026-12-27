@@ -209,6 +209,7 @@ pub struct EgressFlow {
 pub struct IngressFlow {
     pub to_container: tokio::sync::mpsc::Sender<Vec<u8>>,
     pub socket: Arc<UdpSocket>,
+    pub target: SocketAddr,
 
     pub src_server: uuid::Uuid,
     pub dst_server: uuid::Uuid,

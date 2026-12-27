@@ -68,7 +68,7 @@ pub async fn control_loop(node: Arc<Node>, conn: Arc<PeerConn>, mut recv: quinn:
                 tracing::debug!(
                     peer = %conn.peer,
                     "control stream ended: {:?}",
-                    err
+                    format!("{err:#}")
                 );
                 conn.close(CloseCode::Protocol);
                 return;
@@ -281,6 +281,8 @@ async fn flow_open(node: &Arc<Node>, conn: &Arc<PeerConn>, open: FlowOpen) {
     }
 
     let (_relay_guard, cancel) = node.relays.register(
+        conn.peer,
+        node.uuid,
         open.src_server,
         open.dst_server,
         open.dst_port,
@@ -334,11 +336,13 @@ async fn flow_open(node: &Arc<Node>, conn: &Arc<PeerConn>, open: FlowOpen) {
 
     let mut udp = conn.udp.lock();
 
-    if *cancel.borrow() {
+    let moved = dial_target(node, &open.dst_server, open.dst_port) != Some(target);
+    if moved || *cancel.borrow() {
         tracing::debug!(
             peer = %conn.peer,
             flow = open.flow_id,
-            "access withdrawn while dialling"
+            moved,
+            "access withdrawn or container moved while dialling"
         );
         reader.abort();
         writer.abort();
@@ -347,6 +351,7 @@ async fn flow_open(node: &Arc<Node>, conn: &Arc<PeerConn>, open: FlowOpen) {
     let flow = IngressFlow {
         to_container,
         socket,
+        target,
         src_server: open.src_server,
         dst_server: open.dst_server,
         dst_port: open.dst_port,
@@ -602,7 +607,7 @@ pub async fn stream_loop(node: Arc<Node>, conn: Arc<PeerConn>) {
 
             async move {
                 if let Err(err) = inbound_stream(node, conn, send, recv).await {
-                    tracing::debug!("inbound relay ended: {:?}", err);
+                    tracing::debug!("inbound relay ended: {:?}", format!("{err:#}"));
                 }
             }
         });
@@ -709,6 +714,8 @@ async fn inbound_stream(
     // registered before the dial, so a snapshot that withdraws access mid-connect still
     // reaches this relay; the re-check below covers one that lands just before this
     let (_guard, cancel) = node.relays.register(
+        conn.peer,
+        node.uuid,
         open.src_server,
         open.dst_server,
         open.dst_port,
@@ -752,6 +759,15 @@ async fn inbound_stream(
             "access withdrawn while dialling"
         );
         reject(code, &mut send, &mut recv);
+        return Ok(());
+    }
+    if dial_target(&node, &open.dst_server, open.dst_port) != Some(target) {
+        tracing::debug!(
+            peer = %conn.peer,
+            target = %target,
+            "container moved while dialling"
+        );
+        reject(StreamCode::Unavailable, &mut send, &mut recv);
         return Ok(());
     }
 

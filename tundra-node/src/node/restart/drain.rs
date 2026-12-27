@@ -93,7 +93,11 @@ pub fn take_udp(conn: &PeerConn) -> CarriedUdp {
         })
         .collect();
 
-    CarriedUdp { egress, ingress }
+    CarriedUdp {
+        egress,
+        ingress,
+        next_id: tables.egress.next_id(),
+    }
 }
 
 pub async fn drain_peer(node: Arc<Node>, conn: Arc<PeerConn>, budget: Duration) -> PeerDrain {

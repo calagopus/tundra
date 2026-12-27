@@ -4,7 +4,7 @@ members = ["tundra-common", "tundra-node", "tundra-testpanel"]
 default-members = ["tundra-node"]
 package.rust-version = "1.101.0"
 package.license = "MIT"
-package.version = "1.0.3"
+package.version = "1.0.4"
 package.edition = "2024"
 
 [workspace.dependencies]
@@ -26,7 +26,7 @@ anyhow = "1.0.98"
 axum = { version = "0.8.1", features = ["http2", "ws"] }
 axum-server = { version = "0.9.0", features = ["tls-rustls"] }
 bollard = "0.22.0"
-rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 rand = "0.10.0"
 base64 = "0.23.0"
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pkcs8", "pem"] }

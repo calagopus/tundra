@@ -12,7 +12,11 @@ use crate::node::{
             next_group, send_payload,
         },
     },
-    restart::resume::{AdoptedFrontend, Bound},
+    restart::{
+        Killed,
+        frozen::FrozenFlow,
+        resume::{AdoptedFrontend, Bound},
+    },
 };
 use std::{
     collections::HashMap,
@@ -353,9 +357,14 @@ async fn egress_tcp(node: Arc<Node>, key: FrontendKey, tcp: TcpStream, from: Soc
             );
             return;
         };
-        let (_guard, cancel) =
-            node.relays
-                .register(key.src_server, key.dst_server, key.port, Transport::Tcp);
+        let (_guard, cancel) = node.relays.register(
+            node.uuid,
+            node.uuid,
+            key.src_server,
+            key.dst_server,
+            key.port,
+            Transport::Tcp,
+        );
 
         let backend = match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(target)).await {
             Ok(Ok(s)) => s,
@@ -391,6 +400,14 @@ async fn egress_tcp(node: Arc<Node>, key: FrontendKey, tcp: TcpStream, from: Soc
                 dst = %key.dst_server,
                 reason = %code.to_str(),
                 "access withdrawn while dialling"
+            );
+            return;
+        }
+        if dial_target(&node, &key.dst_server, key.port) != Some(target) {
+            tracing::debug!(
+                dst = %key.dst_server,
+                target = %target,
+                "container moved while dialling"
             );
             return;
         }
@@ -478,9 +495,14 @@ async fn egress_tcp(node: Arc<Node>, key: FrontendKey, tcp: TcpStream, from: Soc
 
     let _flow_guard = TcpFlowGuard::new(Arc::clone(&conn.tcp), Arc::clone(&flow));
 
-    let (_guard, cancel) =
-        node.relays
-            .register(key.src_server, key.dst_server, key.port, Transport::Tcp);
+    let (_guard, cancel) = node.relays.register(
+        node.uuid,
+        dst.node_uuid,
+        key.src_server,
+        key.dst_server,
+        key.port,
+        Transport::Tcp,
+    );
 
     let Ok((mut send, recv)) = conn.conn.open_bi().await else {
         return;
@@ -811,6 +833,10 @@ async fn local_udp_reader(
 }
 
 pub async fn on_container_event(node: &Arc<Node>, id: &str, name: Option<&str>, started: bool) {
+    if !started {
+        node.died.lock().insert(id.to_owned());
+    }
+
     let index = node.index();
     let mut affected = Vec::new();
     for server in index.servers_on(&node.uuid) {
@@ -860,9 +886,28 @@ pub async fn on_container_event(node: &Arc<Node>, id: &str, name: Option<&str>, 
 fn drain_container_flows(node: &Arc<Node>, affected: &[uuid::Uuid]) {
     let cancelled = node
         .relays
-        .cancel_where(|src, dst, _, _| affected.contains(src) || affected.contains(dst));
+        .cancel_where(|e| affected.contains(&e.src) || affected.contains(&e.dst));
     if cancelled > 0 {
         tracing::info!(flows = cancelled, "reset relays of a dead container");
+    }
+
+    let doomed =
+        |f: &FrozenFlow| affected.contains(&f.src_server) || affected.contains(&f.dst_server);
+    let mut parked = node.frozen.drain_where(doomed);
+    for carried in node.carried.lock().values_mut() {
+        parked.extend(carried.flows.extract_if(.., |f| doomed(f)));
+    }
+    if !parked.is_empty() {
+        tracing::info!(
+            flows = parked.len(),
+            "reset frozen relays of a dead container"
+        );
+        node.restart
+            .counters
+            .killed(Killed::Unmatched, parked.len() as u64);
+        for flow in parked {
+            flow.kill();
+        }
     }
 
     for peer in node.peers.connected() {

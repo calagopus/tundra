@@ -31,7 +31,7 @@ use anyhow::Context;
 use quinn::{Connection, Endpoint};
 use rustls::crypto::CryptoProvider;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     os::fd::RawFd,
     sync::{
@@ -42,7 +42,7 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 use tundra_common::{
-    admit::{Transport, port_registered},
+    admit::{Transport, admit},
     codes::CloseCode,
     flow::Parity,
     hash::Hash32,
@@ -127,6 +127,7 @@ pub struct Node {
     hosts_template: String,
     pub frontends: parking_lot::Mutex<HashMap<FrontendKey, FrontendHandle>>,
     pub containers: parking_lot::Mutex<HashMap<uuid::Uuid, ContainerInfo>>,
+    pub died: parking_lot::Mutex<HashSet<String>>,
 
     tokens: Arc<TokenStore>,
     pub restart: Arc<Handover>,
@@ -179,6 +180,7 @@ impl Node {
             hosts_template: config.hosts_path.clone(),
             frontends: parking_lot::Mutex::new(HashMap::new()),
             containers: parking_lot::Mutex::new(HashMap::new()),
+            died: parking_lot::Mutex::new(HashSet::new()),
             tokens,
             restart,
             frozen: Arc::new(FrozenStore::default()),
@@ -299,67 +301,26 @@ impl Node {
         self.metrics.epoch.store(epoch, Relaxed);
         self.metrics.snapshots_applied.fetch_add(1, Relaxed);
 
-        for peer in self.peers.connected() {
-            let Some(conn) = self.peers.get(&peer) else {
-                continue;
-            };
-
-            let still_pinned =
-                peer_cert_hash(&conn.conn).is_some_and(|h| new.node_by_cert(&h) == Some(peer));
-            if !still_pinned {
-                tracing::warn!(
-                    peer = %peer,
-                    "certificate no longer pinned, closing connection"
-                );
-                conn.close(CloseCode::Revoked);
-                self.peers.remove(&conn);
-                self.metrics.detach_peer(&conn.metrics);
-            }
-        }
+        self.revalidate_peers();
 
         for peer in revoked_nodes(&old, &new) {
             self.peers.end_dial(&peer);
         }
 
-        let withdrawn = self.relays.cancel_where(|src, dst, port, transport| {
-            !new.allows(src, dst) || !port_registered(&new, dst, port, transport)
+        let withdrawn = self.relays.cancel_where(|e| {
+            admit(
+                &new,
+                &e.src_owner,
+                &e.dst_owner,
+                &e.src,
+                &e.dst,
+                e.port,
+                e.transport,
+            )
+            .is_err()
         });
         if withdrawn > 0 {
             tracing::info!(flows = withdrawn, "reset relays whose access was withdrawn");
-        }
-
-        for conn in self.peers.connected() {
-            let Some(peer) = self.peers.get(&conn) else {
-                continue;
-            };
-
-            let dropped = {
-                let mut udp = peer.udp.lock();
-                let egress = udp
-                    .egress
-                    .drain_where(|_, f| {
-                        !new.allows(&f.src_server, &f.dst_server)
-                            || !port_registered(&new, &f.dst_server, f.dst_port, Transport::Udp)
-                    })
-                    .len();
-                let ingress = udp
-                    .ingress
-                    .drain_where(|_, f| {
-                        !new.allows(&f.src_server, &f.dst_server)
-                            || !port_registered(&new, &f.dst_server, f.dst_port, Transport::Udp)
-                    })
-                    .len();
-                egress + ingress
-            };
-            if dropped > 0 {
-                tracing::info!(
-                    peer = %peer.peer,
-                    flows = dropped,
-                    "dropped flows whose access was withdrawn"
-                );
-            }
-
-            peer.refresh_flow_metrics();
         }
 
         self.reconcile_local().await;
@@ -383,10 +344,84 @@ impl Node {
         }
     }
 
+    fn revalidate_peers(&self) {
+        for peer in self.peers.connected() {
+            if let Some(conn) = self.peers.get(&peer) {
+                self.revalidate(&conn);
+            }
+        }
+    }
+
+    /// Reads the index itself: a connection is published before it is revalidated and the index
+    /// is swapped before the peers are walked, so a concurrent snapshot is seen by one of them.
+    fn revalidate(&self, conn: &Arc<PeerConn>) -> bool {
+        let index = self.index();
+        let pinned =
+            peer_cert_hash(&conn.conn).is_some_and(|h| index.node_by_cert(&h) == Some(conn.peer));
+        if !pinned {
+            tracing::warn!(
+                peer = %conn.peer,
+                "certificate no longer pinned, closing connection"
+            );
+            conn.close(CloseCode::Revoked);
+            self.peers.remove(conn);
+            self.metrics.detach_peer(&conn.metrics);
+            return false;
+        }
+
+        let dropped = {
+            let mut udp = conn.udp.lock();
+            let egress = udp
+                .egress
+                .drain_where(|_, f| {
+                    admit(
+                        &index,
+                        &self.uuid,
+                        &conn.peer,
+                        &f.src_server,
+                        &f.dst_server,
+                        f.dst_port,
+                        Transport::Udp,
+                    )
+                    .is_err()
+                })
+                .len();
+            let ingress = udp
+                .ingress
+                .drain_where(|_, f| {
+                    admit(
+                        &index,
+                        &conn.peer,
+                        &self.uuid,
+                        &f.src_server,
+                        &f.dst_server,
+                        f.dst_port,
+                        Transport::Udp,
+                    )
+                    .is_err()
+                        || ingress::dial_target(self, &f.dst_server, f.dst_port) != Some(f.target)
+                })
+                .len();
+            egress + ingress
+        };
+        if dropped > 0 {
+            tracing::info!(
+                peer = %conn.peer,
+                flows = dropped,
+                "dropped flows whose access was withdrawn or whose container moved"
+            );
+        }
+
+        conn.refresh_flow_metrics();
+
+        true
+    }
+
     pub async fn reconcile_local(self: &Arc<Self>) {
         let _guard = self.reconciling.lock().await;
         let index = self.index();
         self.refresh_containers(&index).await;
+        self.revalidate_peers();
         crate::node::frontend::reconcile(self, &index).await;
         self.reconcile_hosts(&index);
     }
@@ -395,6 +430,8 @@ impl Node {
         let Some(docker) = &self.docker else {
             return;
         };
+
+        self.died.lock().clear();
 
         let mut found = HashMap::new();
         for server in index.servers_on(&self.uuid) {
@@ -420,7 +457,15 @@ impl Node {
             }
         }
 
-        *self.containers.lock() = found;
+        self.publish_containers(found);
+    }
+
+    fn publish_containers(&self, mut found: HashMap<uuid::Uuid, ContainerInfo>) {
+        // a death recorded after this is removed from the map by its own handler
+        let mut containers = self.containers.lock();
+        let died = self.died.lock();
+        found.retain(|_, info| !died.contains(&info.id));
+        *containers = found;
     }
 
     #[inline]
@@ -481,7 +526,7 @@ impl Node {
                 tracing::warn!(
                     peer = %peer,
                     "failed to dial the peer: {:?}",
-                    err
+                    format!("{err:#}")
                 );
                 None
             }
@@ -735,7 +780,7 @@ impl Node {
                     async move { node.drive(conn, control_recv).await }
                 });
 
-                true
+                self.revalidate(&conn)
             }
             Install::Rejected(loser) => {
                 close_loser(&loser);
@@ -773,7 +818,7 @@ impl Node {
         tracing::info!(
             peer = %conn.peer,
             role = %conn.role.to_str(),
-            reason = %reason,
+            reason = ?reason.to_string(),
             "peer connection closed"
         );
 
@@ -1072,7 +1117,7 @@ pub async fn accept_loop(node: Arc<Node>) {
                 let result = accept_one(&node, incoming).await;
                 drop(slot);
                 if let Err(err) = result {
-                    tracing::debug!("rejected an inbound connection: {:?}", err);
+                    tracing::debug!("rejected an inbound connection: {:?}", format!("{err:#}"));
                 }
             }
         });
@@ -1366,91 +1411,225 @@ pub async fn maintenance_loop(node: Arc<Node>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::{relay::flows::Side, restart::frozen::FrozenFlow};
+    use std::path::PathBuf;
+    use tokio::net::{TcpListener, TcpStream};
+    use tundra_common::{
+        state::{AclEntry, PortSpec, Proto, ServerEntry},
+        wire::HalfClose,
+    };
+
+    fn node() -> (Arc<Node>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tundra-snapshot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(Vec::<String>::new())
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        std::fs::write(dir.join("node.key.pem"), key.serialize_pem()).unwrap();
+        std::fs::write(dir.join("node.crt.pem"), cert.pem()).unwrap();
+        let uuid = uuid::Uuid::new_v4();
+        let identity = Identity::from_disk(&dir, uuid).unwrap();
+        let config = Arc::new(NodeConfig {
+            data_dir: dir.clone(),
+            remote: crate::config::RemoteConfig {
+                url: "unix:///unused".into(),
+                token: "test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let remote =
+            Arc::new(RemoteClient::new(Arc::clone(&config), Arc::clone(&provider)).unwrap());
+        let metrics = Arc::new(Metrics::default());
+        let restart = Arc::new(Handover::new(
+            None,
+            Vec::new(),
+            0,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        ));
+        let (refresh_tx, _) = mpsc::channel(1);
+        let node = Node::new(
+            config,
+            identity,
+            remote,
+            metrics,
+            provider,
+            None,
+            Arc::new(frontend::binder::NetnsBinder),
+            restart,
+            refresh_tx,
+        );
+        (node, dir)
+    }
+
+    fn server(id: u16, node_uuid: uuid::Uuid) -> ServerEntry {
+        ServerEntry {
+            uuid: uuid::Uuid::from_u128(id.into()),
+            idx: id,
+            node_uuid,
+            name: format!("s{id}"),
+            aliases: Vec::new(),
+            container_ref: format!("c{id}"),
+            dial_addr: None,
+            ports: vec![PortSpec {
+                port: 8080,
+                proto: Proto::Tcp,
+            }],
+        }
+    }
+
+    fn container(id: &str) -> ContainerInfo {
+        ContainerInfo {
+            id: id.into(),
+            pid: 1,
+            running: true,
+            ip: None,
+            hosts_path: PathBuf::new(),
+        }
+    }
+
+    async fn frozen(id: u64, src_server: uuid::Uuid, dst_server: uuid::Uuid) -> FrozenFlow {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        FrozenFlow {
+            id,
+            side: Side::Frontend,
+            src_server,
+            dst_server,
+            dst_port: 8080,
+            written: 0,
+            consumed: 0,
+            pending_send: Vec::new(),
+            pending_write: Vec::new(),
+            half: HalfClose::default(),
+            tcp: TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap(),
+        }
+    }
+
+    // Node
 
     #[test]
     fn snapshots_coalesce_policy_but_accept_local_changes_and_revoke_existing_relays() {
         tokio_test::block_on(async {
-            let dir =
-                std::env::temp_dir().join(format!("tundra-snapshot-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-            let cert = rcgen::CertificateParams::new(Vec::<String>::new())
-                .unwrap()
-                .self_signed(&key)
-                .unwrap();
-            std::fs::write(dir.join("node.key.pem"), key.serialize_pem()).unwrap();
-            std::fs::write(dir.join("node.crt.pem"), cert.pem()).unwrap();
-            let uuid = uuid::Uuid::new_v4();
-            let identity = Identity::from_disk(&dir, uuid).unwrap();
-            let config = Arc::new(NodeConfig {
-                data_dir: dir.clone(),
-                remote: crate::config::RemoteConfig {
-                    url: "unix:///unused".into(),
-                    token: "test".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let remote =
-                Arc::new(RemoteClient::new(Arc::clone(&config), Arc::clone(&provider)).unwrap());
-            let metrics = Arc::new(Metrics::default());
-            let restart = Arc::new(Handover::new(
-                None,
-                Vec::new(),
-                0,
-                Duration::from_secs(5),
-                Duration::from_secs(30),
-            ));
-            let (refresh_tx, _) = mpsc::channel(1);
-            let node = Node::new(
-                config,
-                identity,
-                remote,
-                Arc::clone(&metrics),
-                provider,
-                None,
-                Arc::new(frontend::binder::NetnsBinder),
-                restart,
-                refresh_tx,
-            );
+            let (node, dir) = node();
+            let uuid = node.uuid;
             let mut snapshot = Snapshot::empty();
             snapshot.epoch = 42;
-            for idx in 0..2 {
-                snapshot.servers.push(tundra_common::state::ServerEntry {
-                    uuid: uuid::Uuid::from_u128(u128::from(idx) + 1),
-                    idx,
-                    node_uuid: uuid,
-                    name: format!("s{idx}"),
-                    aliases: Vec::new(),
-                    container_ref: "old".into(),
-                    dial_addr: None,
-                    ports: vec![tundra_common::state::PortSpec {
-                        port: 8080,
-                        proto: tundra_common::state::Proto::Tcp,
-                    }],
-                });
-            }
+            snapshot.servers = vec![server(1, uuid), server(2, uuid)];
             let src = uuid::Uuid::from_u128(1);
             let dst = uuid::Uuid::from_u128(2);
-            snapshot.acls.push(tundra_common::state::AclEntry {
+            snapshot.acls.push(AclEntry {
                 src_server: src,
                 dst_server: dst,
             });
             node.apply_snapshot(snapshot.clone()).await;
             node.apply_snapshot(snapshot.clone()).await;
-            assert_eq!(metrics.snapshots_applied.load(Relaxed), 1);
+            assert_eq!(node.metrics.snapshots_applied.load(Relaxed), 1);
             snapshot.servers.first_mut().unwrap().container_ref = "new".into();
             node.apply_snapshot(snapshot.clone()).await;
-            assert_eq!(metrics.snapshots_applied.load(Relaxed), 2);
+            assert_eq!(node.metrics.snapshots_applied.load(Relaxed), 2);
             assert_eq!(node.index().server(&src).unwrap().container_ref, "new");
-            let (_guard, cancel) = node.relays.register(src, dst, 8080, Transport::Tcp);
+            let (_guard, cancel) = node
+                .relays
+                .register(uuid, uuid, src, dst, 8080, Transport::Tcp);
             assert!(!*cancel.borrow());
             let mut revoked = Snapshot::empty();
             revoked.epoch = snapshot.epoch;
             node.apply_snapshot(revoked).await;
             assert!(*cancel.borrow());
             assert!(!node.index().allows(&src, &dst));
+            drop(node);
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn moving_a_server_to_another_node_cancels_only_its_relays() {
+        tokio_test::block_on(async {
+            let (node, dir) = node();
+            let [src, moved, stays] = [1, 2, 3].map(uuid::Uuid::from_u128);
+            let [old, new] = [100, 200].map(uuid::Uuid::from_u128);
+            let mut snapshot = Snapshot::empty();
+            snapshot.epoch = 1;
+            snapshot.servers = vec![server(1, node.uuid), server(2, old), server(3, old)];
+            snapshot.acls = [moved, stays]
+                .map(|dst_server| AclEntry {
+                    src_server: src,
+                    dst_server,
+                })
+                .to_vec();
+            node.apply_snapshot(snapshot.clone()).await;
+            let (_a, to_moved) =
+                node.relays
+                    .register(node.uuid, old, src, moved, 8080, Transport::Tcp);
+            let (_b, to_stays) =
+                node.relays
+                    .register(node.uuid, old, src, stays, 8080, Transport::Tcp);
+
+            snapshot.epoch = 2;
+            snapshot.servers[1].node_uuid = new;
+            node.apply_snapshot(snapshot).await;
+
+            assert!(*to_moved.borrow());
+            assert!(!*to_stays.borrow());
+            drop(node);
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_container_that_died_after_inspection_is_not_published() {
+        tokio_test::block_on(async {
+            let (node, dir) = node();
+            let [dead, alive] = [1, 2].map(uuid::Uuid::from_u128);
+            let mut snapshot = Snapshot::empty();
+            snapshot.servers = vec![server(1, node.uuid), server(2, node.uuid)];
+            node.seed_index(snapshot);
+            let found = HashMap::from([(dead, container("id1")), (alive, container("id2"))]);
+
+            frontend::on_container_event(&node, "id1", Some("c1"), false).await;
+            node.publish_containers(found);
+
+            assert!(node.container_of(&dead).is_none());
+            assert!(node.container_of(&alive).is_some());
+            drop(node);
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    // on_container_event
+
+    #[test]
+    fn a_container_death_kills_its_parked_flows_in_both_directions() {
+        tokio_test::block_on(async {
+            let (node, dir) = node();
+            let [dead, alive, remote] = [1, 2, 3].map(uuid::Uuid::from_u128);
+            let peer = uuid::Uuid::from_u128(100);
+            let mut snapshot = Snapshot::empty();
+            snapshot.servers = vec![server(1, node.uuid), server(2, node.uuid), server(3, peer)];
+            node.seed_index(snapshot);
+            node.frozen.park(
+                peer,
+                Parity::Even,
+                Instant::now() + Duration::from_secs(30),
+                vec![
+                    frozen(0, dead, remote).await,
+                    frozen(2, remote, dead).await,
+                    frozen(4, alive, remote).await,
+                ],
+                CarriedUdp::default(),
+            );
+
+            frontend::on_container_event(&node, "id1", Some("c1"), false).await;
+
+            assert_eq!(node.frozen.flows_held(), 1);
+            assert!(node.frozen.take_flow(&peer, 4).is_some());
+            assert_eq!(node.restart.counters.killed_total(), 2);
             drop(node);
             std::fs::remove_dir_all(dir).unwrap();
         });
