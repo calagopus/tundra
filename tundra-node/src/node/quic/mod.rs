@@ -9,7 +9,12 @@ use quinn::{
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
 use rustls::crypto::CryptoProvider;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::OnceCell;
 use tundra_common::wire::ALPN_TUNNEL;
 
 pub mod conn;
@@ -18,6 +23,7 @@ pub mod registry;
 
 pub const KEEPALIVE: Duration = Duration::from_secs(15);
 pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const FAMILY_FALLBACK_DELAY: Duration = Duration::from_millis(250);
 pub const MTU_UPPER_BOUND: u16 = 1500;
 pub const STREAM_RECEIVE_WINDOW: u32 = 1024 * 1024;
 
@@ -129,9 +135,119 @@ pub fn endpoint(bind: SocketAddr, server: quinn::ServerConfig) -> Result<Endpoin
     .context("failed to create the quic endpoint")
 }
 
+pub async fn connect(
+    endpoint: &Endpoint,
+    ipv6_client: &OnceCell<Endpoint>,
+    peer: uuid::Uuid,
+    config: quinn::ClientConfig,
+    addrs: &[SocketAddr],
+) -> Result<quinn::Connection, anyhow::Error> {
+    let bind = endpoint.local_addr()?;
+    let source = bind.ip().to_canonical();
+    // Never bypass an explicitly bound source address.
+    let mut candidates = addrs.iter().copied().filter_map(|mut addr| {
+        addr.set_ip(addr.ip().to_canonical());
+        (source.is_unspecified() || source.is_ipv4() == addr.is_ipv4()).then_some(addr)
+    });
+    let first = candidates
+        .next()
+        .with_context(|| format!("no peer address compatible with {bind}"))?;
+    let server_name = Identity::dns_name_of(&peer);
+    let dial = async |addr: SocketAddr| {
+        // An IPv4 listener cannot send to IPv6. Share a client-only socket across
+        // peers without changing which addresses accept incoming connections.
+        let client = if bind.is_ipv4() && addr.is_ipv6() {
+            ipv6_client
+                .get_or_try_init(|| async { Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into()) })
+                .await
+                .context("failed to bind the IPv6 client socket")?
+        } else {
+            endpoint
+        };
+        tracing::info!(%peer, %addr, "dialing");
+        client
+            .connect_with(config.clone(), addr, &server_name)?
+            .await
+            .with_context(|| format!("failed to complete the quic handshake with {addr}"))
+    };
+
+    let Some(other) = candidates.find(|addr| addr.is_ipv4() != first.is_ipv4()) else {
+        return dial(first).await;
+    };
+
+    // Give the first family a head start without waiting for a full QUIC timeout.
+    // Only the winning handshake proceeds to Hello.
+    let mut primary = std::pin::pin!(dial(first));
+    match tokio::time::timeout(FAMILY_FALLBACK_DELAY, primary.as_mut()).await {
+        Ok(Ok(conn)) => Ok(conn),
+        Ok(Err(err)) => {
+            tracing::debug!(%peer, addr = %first, ?err, "trying the other address family");
+            dial(other).await
+        }
+        Err(_) => {
+            let alternate = std::pin::pin!(dial(other));
+            let (conn, _) = futures::future::select_ok([primary, alternate]).await?;
+            Ok(conn)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_ipv4_listener_can_dial_ipv6_peers() {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+
+        if let Err(err) = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
+            && matches!(
+                err.raw_os_error(),
+                Some(nix::libc::EAFNOSUPPORT | nix::libc::EADDRNOTAVAIL)
+            )
+        {
+            return;
+        }
+
+        let peer = uuid::Uuid::new_v4();
+        let cert = rcgen::generate_simple_self_signed(vec![Identity::dns_name_of(&peer)]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let client = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        let server =
+            quinn::ServerConfig::with_single_cert(vec![cert.cert.into()], key.into()).unwrap();
+        let local = endpoint("0.0.0.0:0".parse().unwrap(), server.clone()).unwrap();
+        let bound = endpoint("127.0.0.1:0".parse().unwrap(), server.clone()).unwrap();
+        let remote = endpoint("[::1]:0".parse().unwrap(), server).unwrap();
+        let addr = remote.local_addr().unwrap();
+        let ipv6 = OnceCell::new();
+
+        assert!(
+            connect(&bound, &ipv6, peer, client.clone(), &[addr])
+                .await
+                .is_err()
+        );
+        assert!(!ipv6.initialized());
+
+        // A silent IPv4 peer must not stall the IPv6 attempt.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut source = None;
+        for addrs in [vec![addr], vec![silent.local_addr().unwrap(), addr]] {
+            let (outgoing, incoming) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    connect(&local, &ipv6, peer, client.clone(), &addrs),
+                    async { remote.accept().await.unwrap().await }
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(outgoing.unwrap().remote_address(), addr);
+            let from = incoming.unwrap().remote_address();
+            assert_eq!(*source.get_or_insert(from), from);
+        }
+        assert!(local.local_addr().unwrap().is_ipv4());
+    }
 
     #[test]
     fn the_transport_limits_match_the_documented_caps() {
